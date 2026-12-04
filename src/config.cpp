@@ -111,8 +111,8 @@ void apply_key(Settings& out, const std::string& key, const std::string& val)
     else if (key == "slicer_crl_pem")              out.slicer_crl_pem = val;
     else if (key == "client_name")                 out.client_name = val;
     else if (key == "mytask_pop") {
-        // `auto` and an absent key both mean the default: PoP on in every
-        // region (mytask_pop_set stays false).
+        // `auto` and an absent key both mean the default: follow the
+        // target printer's harvested mode (mytask_pop_set stays false).
         const bool explicit_val = to_lower(val) != "auto";
         out.mytask_pop_set = explicit_val;
         out.mytask_pop      = explicit_val ? truthy(val) : false;
