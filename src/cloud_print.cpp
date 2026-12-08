@@ -1160,8 +1160,12 @@ int Agent::run_cloud_print_job(const BBL::PrintParams& p,
     // immediately: the rejection frame can arrive within ~40 ms of task
     // creation, well before this function returns.
     {
+        // cloud_region() -> country_code() locks mu_: resolve it before the
+        // guard or the same thread deadlocks (stuck the whole print thread
+        // in 0.2.78, issue #50 follow-up).
+        const std::string region = cloud_region();
         std::lock_guard<std::mutex> lk(mu_);
-        pending_cloud_task_ = PendingCloudTask{p.dev_id, api, cloud_region(),
+        pending_cloud_task_ = PendingCloudTask{p.dev_id, api, region,
                                                token, uid, task_body, task_id,
                                                pop_attached};
     }
