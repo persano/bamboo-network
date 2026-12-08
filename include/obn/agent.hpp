@@ -17,6 +17,7 @@
 #include "obn/state.hpp"
 #include "obn/bambu_networking.hpp"
 #include "obn/mqtt_client.hpp"
+#include "obn/signing.hpp"
 
 namespace obn {
 namespace ssdp { class Discovery; }
@@ -218,11 +219,6 @@ public:
     // asks the printer which app certificates it already trusts. The report response is parsed by harvest_security_report into
     // app_certs_by_dev_. Returns false on publish failure.
     bool request_app_cert_list(const std::string& dev_id);
-
-    // True once a push_status frame carried print.flag3 bit 16 (A/P-series
-    // external change assist — a presence hook, not a security signal,
-    // see #162). Latched by harvest_security_flags().
-    bool printer_supports_new_auth(const std::string& dev_id) const;
 
     // Fire-and-forget app_cert_install when slicer_app_cert_usable().
     // Called from install_device_cert (Studio ABI ~1 Hz / after connect).
@@ -466,6 +462,7 @@ public:
     // proactively dispatches signed/encrypted prepare command to the printer,
     // and returns "bambu:///tutk?uid=...".
     std::string remote_camera_url(const std::string& dev_id);
+    void rescue_cloud_liveview(const std::string& dev_id, const std::string& json);
     // Friendly name from the last SSDP packet for this printer IP, or "".
     std::string device_display_name_for_ip(const std::string& dev_ip) const;
     // Bearer + optional Studio certification headers for api.bambulab.com.
@@ -503,17 +500,12 @@ private:
     void harvest_security_report(const std::string& dev_id,
                                  const std::string& json);
 
-    // Scans a push_status frame for print.flag3 and latches bit 16 (A/P-series
-    // external change assist — presence hook only, not a security signal,
-    // see #162). Cheap substring prefilter; full JSON parse only on candidate
-    // frames.
-    void harvest_security_flags(const std::string& dev_id,
-                                const std::string& json);
-
     // Scans a push_status frame for print.fun (a hex-string capability
     // bitmask) and records the printer's Developer Mode from bit 29 (clear =
-    // on, set = secured) into dev_mode_on_by_dev_. Cheap substring prefilter;
-    // full JSON parse only on candidate frames. See research/10.03.
+    // on, set = secured) into dev_mode_on_by_dev_. A frame without fun leaves
+    // the device absent from the map (Developer Mode state Unknown). Cheap
+    // substring prefilter; full JSON parse only on candidate frames. See
+    // research/10.03.
     void harvest_developer_mode(const std::string& dev_id,
                                 const std::string& json);
 
@@ -542,12 +534,17 @@ private:
                          std::chrono::steady_clock::time_point since,
                          std::chrono::milliseconds timeout);
 
-    // Whether outbound signed print fields should be treated as Developer
-    // Mode (keep cleartext url/param) vs secured (drop cleartext, *_enc only).
-    // Uses the harvested print.fun bit 29 when seen; before the first fun
-    // frame, defaults to secured only when full signing material is present
-    // (slicer key + app cert + CRL), because without it we can neither sign
-    // nor operate a secured printer, so cleartext must be kept.
+    // How outbound signed print fields should treat the cleartext url/param/
+    // ttcode: Developer Mode (keep cleartext), secured (drop it, *_enc only),
+    // or unknown (keep it). Uses the harvested print.fun bit 29 when seen;
+    // before the first fun frame the state is Unknown, which keeps cleartext,
+    // because firmware that never reports fun (Developer Mode, pre-secured
+    // builds) needs it, and a secured printer reports fun before its first
+    // print, so it is Secured by then. See research/10.03.
+    obn::signing::DevMode developer_mode_state(const std::string& dev_id) const;
+    // developer_mode_state with a key-material default while no fun frame was
+    // seen yet: assume secured only when we can actually sign, else keep
+    // cleartext. The mytask_pop gate keys on this (issue #50).
     bool developer_mode_effective(const std::string& dev_id) const;
 
     // Scans a push_status frame for ipcam.rtsp_url and latches the LAN
@@ -654,20 +651,18 @@ private:
     // reach them.
     std::map<std::string, DeviceFw> device_fw_;
 
-    // Command-security capability + provisioning state, keyed by dev_id.
-    // sec_new_auth_by_dev_: latched true when print.flag3 bit 16 is seen.
-    // app_certs_by_dev_: cert_ids the printer reported as trusted via the
-    // security.app_cert_list response. Both guarded by mu_.
-    std::map<std::string, bool>                 sec_new_auth_by_dev_;
+    // Command-security provisioning state, keyed by dev_id: cert_ids the
+    // printer reported as trusted via the security.app_cert_list response.
+    // Guarded by mu_.
     std::map<std::string, std::set<std::string>> app_certs_by_dev_;
 
     // Printer Developer Mode, harvested from push_status print.fun bit 29
     // (clear = Developer Mode on, set = secured). Presence of a key means we
     // have seen a fun bitmask for that dev_id this session; the value is
-    // "Developer Mode on". NOT latch-once: the on-screen toggle is live, so
-    // every frame carrying fun updates it. Guarded by mu_. Read via
-    // developer_mode_effective(), which falls back to a key-material default
-    // until the first fun frame arrives. See research/10.03-mqtt-field-encryption.md.
+    // "Developer Mode on". Absence means Unknown (no fun frame yet). NOT
+    // latch-once: the on-screen toggle is live, so every frame carrying fun
+    // updates it. Guarded by mu_. Read via developer_mode_state(). See
+    // research/10.03-mqtt-field-encryption.md.
     std::map<std::string, bool>                 dev_mode_on_by_dev_;
     // TUTK readiness per dev_id, see harvest_tutk_server_status(). Guarded
     // by mu_; tutk_ready_cv_ is notified on every update.

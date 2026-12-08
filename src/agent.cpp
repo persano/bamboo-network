@@ -1326,52 +1326,6 @@ void Agent::harvest_security_report(const std::string& dev_id,
     }
 }
 
-void Agent::harvest_security_flags(const std::string& dev_id,
-                                   const std::string& json)
-{
-    // Prefilter: only pushall/push_status frames carry flag3.
-    if (json.find("flag3") == std::string::npos) return;
-
-    std::string perr;
-    auto root = obn::json::parse(json, &perr);
-    if (!root) return;
-    const auto& f3 = root->find("print.flag3");
-    if (!f3.is_number()) return;
-
-    // Bit 16 is A/P-series multi-color external change assist
-    // (OrcaSlicer DeviceManager.hpp:592, "for A/P series"), set on every
-    // A/P-series printer — it says nothing about firmware security
-    // (ClusterM/open-bamboo-networking#162). We keep it only as a cheap
-    // per-device "A/P-series present" hook for the signing-material check
-    // below: latch once true, never clear, so an incremental frame that
-    // omits the bit doesn't undo a prior pushall.
-    const bool supported = ((f3.as_int() >> 16) & 1) != 0;
-    if (!supported) return;
-    std::lock_guard<std::mutex> lk(mu_);
-    bool& latched = sec_new_auth_by_dev_[dev_id];
-    if (!latched) {
-        latched = true;
-        OBN_INFO("dev=%s: flag3 bit16 (A/P-series external change assist), "
-                 "verifying app signing material", dev_id.c_str());
-        // First sight of an A/P-series printer: make sure we actually hold
-        // signing material for it (issue #2 — unsigned prints to a secured
-        // printer are rejected with 84033543). Fetch runs detached; mu_ is
-        // held but the worker only takes mu_ after fetch_and_store returns.
-        if (!obn::signing::slicer_signing_key_present() ||
-            !obn::signing::slicer_app_cert_usable() ||
-            !obn::appcert::material_consistent() ||
-            obn::signing::slicer_crl_expired())
-            ensure_app_cert_material_();
-    }
-}
-
-bool Agent::printer_supports_new_auth(const std::string& dev_id) const
-{
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = sec_new_auth_by_dev_.find(dev_id);
-    return it != sec_new_auth_by_dev_.end() && it->second;
-}
-
 void Agent::harvest_developer_mode(const std::string& dev_id,
                                    const std::string& json)
 {
@@ -1426,6 +1380,16 @@ void Agent::harvest_developer_mode(const std::string& dev_id,
         OBN_INFO("dev=%s Developer Mode %s (print.fun bit29 %s)",
                  dev_id.c_str(), dev_on ? "on" : "off (secured)",
                  dev_on ? "clear" : "set");
+}
+
+obn::signing::DevMode Agent::developer_mode_state(const std::string& dev_id) const
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = dev_mode_on_by_dev_.find(dev_id);
+    if (it == dev_mode_on_by_dev_.end())
+        return obn::signing::DevMode::Unknown;
+    return it->second ? obn::signing::DevMode::On
+                      : obn::signing::DevMode::Secured;
 }
 
 bool Agent::developer_mode_effective(const std::string& dev_id) const
@@ -1782,7 +1746,7 @@ int Agent::send_message_to_printer(const std::string& dev_id,
         sign = obn::signing::would_sign(json_str) &&
                obn::signing::slicer_app_cert_usable() &&
                obn::appcert::material_consistent();
-        if (!sign && printer_supports_new_auth(dev_id)) {
+        if (!sign && developer_mode_state(dev_id) == obn::signing::DevMode::Secured) {
             static std::atomic<bool> warned{false};
             if (!warned.exchange(true))
                 OBN_WARN("send: printer %s requires signed print commands "
@@ -1810,7 +1774,7 @@ int Agent::send_message_to_printer(const std::string& dev_id,
 
     EVP_PKEY* dev_pub = cert_store::get_printer_pub_key(dev_id);
     std::string signed_json =
-        obn::signing::maybe_sign(json_str, dev_pub, developer_mode_effective(dev_id));
+        obn::signing::maybe_sign(json_str, dev_pub, developer_mode_state(dev_id));
     if (dev_pub) EVP_PKEY_free(dev_pub);
     if (sign)
         OBN_DEBUG("SIGNED-ENVELOPE dev=%s bytes=%zu json=%s",
@@ -2203,7 +2167,6 @@ void Agent::notify_http_error(unsigned int status, const std::string& body)
 void Agent::notify_local_message(const std::string& dev_id, const std::string& json)
 {
     harvest_security_report(dev_id, json);
-    harvest_security_flags(dev_id, json);
     harvest_developer_mode(dev_id, json);
     harvest_media_caps(dev_id, json);
     harvest_tutk_server_status(dev_id, json);
@@ -2346,6 +2309,10 @@ void Agent::notify_local_message(const std::string& dev_id, const std::string& j
                      cover_id.c_str(),
                      cover_version.empty() ? "-" : cover_version.c_str(),
                      host.empty() ? "; no LAN session, no cover fetch" : "");
+        }
+        if (!host.empty()) {
+            cover_cache::ensure(host, dev_id, user, pass,
+                                subtask_name, plate_idx, cover_version);
         }
         if (!host.empty()) {
             // COVER-01: choose the LISTING-MATCH key — gcode_file basename
@@ -3070,6 +3037,11 @@ bool Agent::request_app_cert_install(const std::string& dev_id)
     msg += obn::json::escape(app_cert);
     msg += ",\"crl\":";
     msg += obn::json::escape(crl);
+#if ABI_VERSION >= 0x020804
+    // Stock agents send these from 02.08.04 on; some firmware (H3C
+    // 01.01.03.00) does not trust the cert without them.
+    msg += R"(,"c_type":"studio","c_capability":1)";
+#endif
     msg += "}}";
 
     int rc = send_message(dev_id, msg, /*qos=*/0);
@@ -3433,7 +3405,6 @@ BBL::OnMessageFn Agent::make_cloud_message_callback()
         (std::string dev_id, std::string json)
     {
         harvest_security_report(dev_id, json);
-        harvest_security_flags(dev_id, json);
         harvest_developer_mode(dev_id, json);
         harvest_media_caps(dev_id, json);
         harvest_tutk_server_status(dev_id, json);
@@ -3849,7 +3820,7 @@ int Agent::cloud_send_message(const std::string& dev_id,
         sign = obn::signing::would_sign(json_str) &&
                obn::signing::slicer_app_cert_usable() &&
                obn::appcert::material_consistent();
-        if (!sign && printer_supports_new_auth(dev_id)) {
+        if (!sign && developer_mode_state(dev_id) == obn::signing::DevMode::Secured) {
             static std::atomic<bool> warned{false};
             if (!warned.exchange(true))
                 OBN_WARN("send: printer %s requires signed print commands "
@@ -3869,7 +3840,7 @@ int Agent::cloud_send_message(const std::string& dev_id,
 
     EVP_PKEY* dev_pub = cert_store::get_printer_pub_key(dev_id);
     std::string signed_json =
-        obn::signing::maybe_sign(json_str, dev_pub, developer_mode_effective(dev_id));
+        obn::signing::maybe_sign(json_str, dev_pub, developer_mode_state(dev_id));
     if (dev_pub) EVP_PKEY_free(dev_pub);
     if (sign)
         OBN_DEBUG("CLOUD SIGNED-ENVELOPE dev=%s bytes=%zu json=%s",
