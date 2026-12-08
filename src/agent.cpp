@@ -2311,10 +2311,6 @@ void Agent::notify_local_message(const std::string& dev_id, const std::string& j
                      host.empty() ? "; no LAN session, no cover fetch" : "");
         }
         if (!host.empty()) {
-            cover_cache::ensure(host, dev_id, user, pass,
-                                subtask_name, plate_idx, cover_version);
-        }
-        if (!host.empty()) {
             // COVER-01: choose the LISTING-MATCH key — gcode_file basename
             // when the frame carries it, subtask_name (MakerWorld profile
             // title) when it doesn't. Identity is untouched: the gate, the

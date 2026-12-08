@@ -689,8 +689,6 @@ private:
 
     void rescue_cloud_project_file(const std::string& dev_id,
                                    const std::string& json);
-    void rescue_cloud_liveview(const std::string& dev_id,
-                               const std::string& json);
     // Defined in cloud_print.cpp next to create_task(). Called from a
     // detached thread out of rescue_cloud_project_file().
     void retry_cloud_task_with_pop(const std::string& dev_id,
