@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -47,6 +48,15 @@ static std::string resolve_key_path()
     return obn::config::path_in_dir("slicer_key.pem");
 }
 
+// Same for the slicer certificate; the mirror of resolve_key_path so both
+// material caches key their reload on one resolver each.
+static std::string resolve_cert_path()
+{
+    const auto& cfg = obn::config::current().slicer_cert_pem;
+    if (!cfg.empty()) return cfg;
+    return obn::config::path_in_dir("slicer_cert.pem");
+}
+
 // Reads a whole file into a string. "" on any failure. `path` is an absolute
 // or config-relative path already resolved by the caller.
 static std::string read_pem_file(const std::string& path)
@@ -67,9 +77,7 @@ static std::string read_pem_file(const std::string& path)
 
 std::string slicer_cert_pem()
 {
-    const auto& cfg = obn::config::current().slicer_cert_pem;
-    return read_pem_file(cfg.empty() ? obn::config::path_in_dir("slicer_cert.pem")
-                                     : cfg);
+    return read_pem_file(resolve_cert_path());
 }
 
 std::string slicer_crl_pem()
@@ -141,17 +149,34 @@ struct AppCertIds {
 
 static const AppCertIds& app_cert_ids()
 {
-    static const AppCertIds ids = []() -> AppCertIds {
-        auto cert = load_slicer_leaf_cert();
-        if (!cert) return {};
-        const std::string serial = leaf_serial_hex_lower(cert.get());
-        const std::string issuer = leaf_issuer_rfc2253(cert.get());
-        if (serial.empty() || issuer.empty()) return {};
-        AppCertIds out;
-        out.mqtt = serial + issuer;
-        out.http = issuer + ":" + serial;
-        return out;
-    }();
+    // Re-read when the configured path changes: obn.conf can be reloaded
+    // and the tests swap config directories inside one process. Production
+    // resolves one path for the whole lifetime, so this stays parse-once
+    // with a string compare per use. The superseded copy is retired, not
+    // freed, because callers hold references into it.
+    static std::mutex              mu;
+    static std::string             loaded_path;
+    static bool                    loaded = false;
+    static AppCertIds              ids;
+    static std::vector<AppCertIds> retired;
+    const std::string path = resolve_cert_path();
+    std::lock_guard<std::mutex> lk(mu);
+    if (!loaded || path != loaded_path) {
+        if (loaded) retired.push_back(ids);
+        ids = []() -> AppCertIds {
+            auto cert = load_slicer_leaf_cert();
+            if (!cert) return {};
+            const std::string serial = leaf_serial_hex_lower(cert.get());
+            const std::string issuer = leaf_issuer_rfc2253(cert.get());
+            if (serial.empty() || issuer.empty()) return {};
+            AppCertIds out;
+            out.mqtt = serial + issuer;
+            out.http = issuer + ":" + serial;
+            return out;
+        }();
+        loaded_path = path;
+        loaded      = true;
+    }
     return ids;
 }
 
@@ -190,7 +215,22 @@ static std::unique_ptr<EVP_PKEY, PkeyDel> load_pkey()
 
 EVP_PKEY* slicer_pkey()
 {
-    static const std::unique_ptr<EVP_PKEY, PkeyDel> key = load_pkey();
+    // Same path-keyed reload as app_cert_ids(): parse once per configured
+    // path, retire (never free) the superseded key because callers keep
+    // the raw pointer while signing.
+    static std::mutex                             mu;
+    static std::string                            loaded_path;
+    static bool                                   loaded = false;
+    static std::unique_ptr<EVP_PKEY, PkeyDel>     key;
+    static std::vector<std::unique_ptr<EVP_PKEY, PkeyDel>> retired;
+    const std::string path = resolve_key_path();
+    std::lock_guard<std::mutex> lk(mu);
+    if (!loaded || path != loaded_path) {
+        if (key) retired.push_back(std::move(key));
+        key         = load_pkey();
+        loaded_path = path;
+        loaded      = true;
+    }
     return key.get();
 }
 

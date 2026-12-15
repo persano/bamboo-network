@@ -902,7 +902,6 @@ static void test_mytask_pop_default_on()
         out << "\n";
     }
     obn::config::load_or_create(dir.string());
-    obn::signing::invalidate_cache();
 
     std::map<std::string, std::string> global;
     global["X-BBL-Client-Name"] = "BambuStudio";
@@ -935,7 +934,6 @@ static void test_mytask_pop_on_without_material_is_noop()
         out << "mytask_pop = 1\n";
     }
     obn::config::load_or_create(dir.string());
-    obn::signing::invalidate_cache();
 
     // Flag on but no key/cert: add_pop_headers must send nothing rather
     // than a blank pair (a blank pair 403s on its own). Forced on for a
@@ -960,7 +958,6 @@ static void test_mytask_pop_on_with_material_attaches_pair()
         out << "mytask_pop = 1\n";
     }
     obn::config::load_or_create(dir.string());
-    obn::signing::invalidate_cache();
 
     // Forced on: attaches for a global region, even when the target does
     // not report secured mode (explicit 1 beats the per-printer gate).
@@ -1007,7 +1004,6 @@ static void test_mytask_pop_auto_on_everywhere()
         out << "mytask_pop = auto\n";
     }
     obn::config::load_or_create(dir.string());
-    obn::signing::invalidate_cache();
 
     std::map<std::string, std::string> global;
     CHECK(obn::cloud_print::test_apply_mytask_pop(global, "GLOBAL", true));
