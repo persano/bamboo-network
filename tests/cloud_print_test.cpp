@@ -36,9 +36,10 @@ namespace obn::cloud_print {
     bool test_apply_mytask_pop(std::map<std::string, std::string>& hdrs,
                                const std::string& region, bool printer_secured);
     bool test_should_retry_mytask_pop(int status_code, bool pop_attached);
-    bool test_should_escalate_mytask_pop(bool params_match, bool pop_attached,
-                                         bool cfg_forced_off,
-                                         bool pop_material_ok);
+    bool test_should_flip_task_shape(bool params_match, bool pop_attached,
+                                     bool cfg_forced_off, bool cfg_forced_on,
+                                     bool pop_material_ok);
+    bool is_rescue_failure(long long code);
 }
 
 static int fail_count = 0;
@@ -1064,29 +1065,50 @@ static void test_should_retry_mytask_pop_decision()
     CHECK(!obn::cloud_print::test_should_retry_mytask_pop(500, false));
 }
 
-static void test_should_escalate_mytask_pop_decision()
+static void test_should_flip_task_shape_decision()
 {
-    // Issue #50: printer answered our locally signed rescue with 84033547,
-    // so the only remaining dispatch form is the cloud task re-created with
-    // the PoP pair. Exactly one combination earns that retry.
-    CHECK(obn::cloud_print::test_should_escalate_mytask_pop(
+    // The mytask_pop gate only guesses which dispatch shape the printer
+    // reads; a refused task earns exactly one flip to the other shape
+    // (issues #50 secured / lenient account, #23 cleartext reader).
+    // Refused without the pair -> re-create it with the pair.
+    CHECK(obn::cloud_print::test_should_flip_task_shape(
         /*params_match=*/true, /*pop_attached=*/false,
-        /*cfg_forced_off=*/false, /*pop_material_ok=*/true));
-    // Original dispatch already carried the pair: re-creating would repeat
-    // the exact request the printer rejected.
-    CHECK(!obn::cloud_print::test_should_escalate_mytask_pop(
-        true, true, false, true));
+        /*cfg_forced_off=*/false, /*cfg_forced_on=*/false,
+        /*pop_material_ok=*/true));
+    // Refused with the pair -> re-create it without; that direction needs
+    // no signing material of ours (the cloud builds the dispatch alone).
+    CHECK(obn::cloud_print::test_should_flip_task_shape(
+        true, true, false, false, false));
     // Kept params do not match this task (another print overwrote them, or
-    // the retry already ran): one-shot, no second attempt.
-    CHECK(!obn::cloud_print::test_should_escalate_mytask_pop(
-        false, false, false, true));
-    // User forced mytask_pop=0: respect the explicit cleartext choice.
-    CHECK(!obn::cloud_print::test_should_escalate_mytask_pop(
-        true, false, true, true));
-    // No usable signing material: a "retry" would create a second cleartext
-    // task the printer rejects again.
-    CHECK(!obn::cloud_print::test_should_escalate_mytask_pop(
-        true, false, false, false));
+    // the flip already ran): one-shot, no second attempt.
+    CHECK(!obn::cloud_print::test_should_flip_task_shape(
+        false, false, false, false, true));
+    // User forced mytask_pop=0: a refused cleartext task is their choice,
+    // do not re-create it with the pair.
+    CHECK(!obn::cloud_print::test_should_flip_task_shape(
+        true, false, true, false, true));
+    // User forced mytask_pop=1: never take the pair away.
+    CHECK(!obn::cloud_print::test_should_flip_task_shape(
+        true, true, false, true, true));
+    // No usable signing material: a pair-direction retry would create a
+    // second cleartext task the printer rejects again.
+    CHECK(!obn::cloud_print::test_should_flip_task_shape(
+        true, false, false, false, false));
+}
+
+static void test_is_rescue_failure_codes()
+{
+    // Which rejection codes may flip the shape of a rescued task (issue #50
+    // rung 2): only answers to our own signed re-publish.
+    CHECK(obn::cloud_print::is_rescue_failure(84033547)); // path-build failed
+    CHECK(obn::cloud_print::is_rescue_failure(84033545)); // signer not trusted
+    CHECK(obn::cloud_print::is_rescue_failure(84033544)); // cleartext url at file verify
+    // The original unsigned rejection (and its re-delivery): our signed
+    // frames never answer 543, so escalating it could start a second task.
+    CHECK(!obn::cloud_print::is_rescue_failure(84033543));
+    // No err_code parsed (0) and unrelated codes never escalate.
+    CHECK(!obn::cloud_print::is_rescue_failure(0));
+    CHECK(!obn::cloud_print::is_rescue_failure(84033540));
 }
 
 // ---------------------------------------------------------------------------
@@ -1293,7 +1315,8 @@ int main()
     test_mytask_pop_on_with_material_attaches_pair();
     test_mytask_pop_auto_on_everywhere();
     test_should_retry_mytask_pop_decision();
-    test_should_escalate_mytask_pop_decision();
+    test_should_flip_task_shape_decision();
+    test_is_rescue_failure_codes();
     test_platform_for_leaf_pem();
     test_cloud_platform_headers();
 

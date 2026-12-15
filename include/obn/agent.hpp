@@ -677,10 +677,11 @@ private:
     std::set<std::string>                       rescued_tasks_;
 
     // Create-time params of the most recent cloud /my/task dispatch. Kept so
-    // that when the printer answers our locally signed rescue with 84033547
-    // (it cannot path-build the app cert, issue #50) we can re-create the
-    // task with the PoP pair — the dispatch form that firmware accepted
-    // before the mytask_pop gate. Empty dev_id = none. Guarded by mu_.
+    // that when the printer refuses the task in the shape the mytask_pop gate
+    // chose (84033547 / 84033544 / 84033545 after our signed rescue, or
+    // result FAIL / ERROR STATE on the dispatch itself — issues #50 and #23)
+    // we can re-create it in the other shape. Empty dev_id = none. Guarded by
+    // mu_.
     struct PendingCloudTask {
         std::string dev_id, api, region, token, uid, body, task_id;
         bool        pop_attached = false;
@@ -691,8 +692,8 @@ private:
                                    const std::string& json);
     // Defined in cloud_print.cpp next to create_task(). Called from a
     // detached thread out of rescue_cloud_project_file().
-    void retry_cloud_task_with_pop(const std::string& dev_id,
-                                   const std::string& task_id);
+    void retry_cloud_task_other_shape(const std::string& dev_id,
+                                      const std::string& task_id);
 
     // Devices seen on the current cloud session (first report flips them in).
     // disconnect_cloud drains this set to release the RSA pubkeys learned
