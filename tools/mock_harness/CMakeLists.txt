@@ -27,12 +27,13 @@ find_package(OpenSSL REQUIRED COMPONENTS SSL Crypto)
 
 set(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 
-# Mirror the root configure_file block (CMakeLists.txt:87-99): config.cpp
-# includes obn_conf_default.h, generated from packaging/obn.conf.in at
-# configure time.
+# Mirror the root configure_file block: config.cpp includes
+# obn_conf_default.h, generated from packaging/obn.conf.in at configure time.
 set(OBN_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${OBN_GENERATED_DIR}")
-file(READ "${REPO_ROOT}/packaging/obn.conf.in" OBN_CONF_DEFAULT_TEMPLATE)
+include("${REPO_ROOT}/cmake/embed_conf_template.cmake")
+obn_conf_template_literals(OBN_CONF_CHUNKS
+                           "${REPO_ROOT}/packaging/obn.conf.in")
 configure_file(
     "${REPO_ROOT}/cmake/obn_conf_default.h.in"
     "${OBN_GENERATED_DIR}/obn_conf_default.h"
