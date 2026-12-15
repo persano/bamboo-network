@@ -232,7 +232,11 @@ client_name = OpenBambooNetworking
 #         printer reports no secured mode (its firmware reads only the
 #         cleartext url; sending the pair would make the cloud encrypt
 #         the url away and the print fails with ERROR STATE, issue #23).
-#         Same as leaving this key out.
+#         Same as leaving this key out. Whichever way this guess goes, a
+#         task the printer refuses anyway is re-created once in the other
+#         shape (pair <-> cleartext), so a wrong guess costs one retry
+#         instead of a dead print; an explicit 1 or 0 is never overridden
+#         by that retry.
 #   1     Force the pair on for any printer (kept so explicit configs
 #         keep working).
 #   0     Force the pair off for any printer.

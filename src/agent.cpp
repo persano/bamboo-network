@@ -1458,6 +1458,11 @@ void Agent::maybe_install_app_cert(const std::string& dev_id)
     (void)request_app_cert_install(dev_id);
 }
 
+namespace cloud_print {
+// Defined in src/cloud_print.cpp next to should_flip_task_shape().
+bool is_rescue_failure(long long code);
+}
+
 // Rescue pattern for Option B (cloud-paired, Developer Mode OFF):
 // When Bambu Cloud dispatches project_file to the printer unsigned, firmware
 // rejects it with err_code 84033543 / HMS 0500-0500-0001-0007 and publishes
@@ -1484,47 +1489,69 @@ void Agent::rescue_cloud_project_file(const std::string& dev_id,
     if (cmd_it == print_obj.end() || !cmd_it->second.is_string()) return;
     if (cmd_it->second.as_string() != "project_file") return;
 
-    auto err_it = print_obj.find("err_code");
-    if (err_it == print_obj.end()) return;
-    bool is_rejection = false;
-    bool is_cert_reject = false;
-    if (err_it->second.is_number()) {
-        const auto code = err_it->second.as_int();
-        is_rejection   = (code == 84033543LL);
-        is_cert_reject = (code == 84033547LL);
-    }
-
-    // Extract task_id (both branches below key on it).
+    // Extract task_id (every branch below keys on it).
     std::string task_id;
     auto tid_it = print_obj.find("task_id");
     if (tid_it != print_obj.end() && tid_it->second.is_string())
         task_id = tid_it->second.as_string();
 
-    if (!is_rejection) {
-        // Reply to OUR locally signed rescue: the printer could not
-        // path-build the app cert (84033547), so the signed re-publish is
-        // dead too and the print would silently never start (issue #50).
-        // Second rung of the ladder: re-create the task with the PoP pair,
-        // the dispatch form this firmware accepted before the mytask_pop
-        // gate. Only for a task we actually rescued, and one-shot inside.
-        if (is_cert_reject && !task_id.empty()) {
-            bool rescued = false;
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                rescued = rescued_tasks_.count(task_id) != 0;
-            }
-            if (rescued) {
-                OBN_INFO("rescue_cloud_project_file dev=%s task=%s: local "
-                         "signed rescue rejected (84033547); retrying the "
-                         "task with the PoP pair",
-                         dev_id.c_str(), task_id.c_str());
-                std::thread([this, dev_id, task_id]() {
-                    retry_cloud_task_with_pop(dev_id, task_id);
-                }).detach();
-            }
-        }
+    // The printer refused the dispatch itself: {"result":"FAIL"} with a
+    // reason instead of an err_code — ERROR STATE means the shape is wrong
+    // for this firmware (url_enc only on a cleartext reader, issue #23), and
+    // any other reason is a refusal a local re-publish cannot answer because
+    // it repeats the same shape. So go straight to flipping the shape of the
+    // cloud task; the kept params inside decide whether that is possible.
+    const auto res_it = print_obj.find("result");
+    if (res_it != print_obj.end() && res_it->second.is_string() &&
+        res_it->second.as_string() == "FAIL" && !task_id.empty()) {
+        OBN_INFO("rescue_cloud_project_file dev=%s task=%s: printer refused "
+                 "the dispatch (result FAIL); flipping the task shape",
+                 dev_id.c_str(), task_id.c_str());
+        std::thread([this, dev_id, task_id]() {
+            retry_cloud_task_other_shape(dev_id, task_id);
+        }).detach();
         return;
     }
+
+    auto err_it = print_obj.find("err_code");
+    if (err_it == print_obj.end()) return;
+    bool is_rejection = false;
+    long long err_code = 0;
+    if (err_it->second.is_number()) {
+        err_code     = err_it->second.as_int();
+        is_rejection = (err_code == 84033543LL);
+    }
+
+    // A rescue-failure rejection of a task we already rescued answers OUR
+    // signed re-publish, not the cloud's dispatch: the local rescue is dead
+    // in every one of those codes (path-build, trust store, cleartext url at
+    // file verify — the last one fires whenever the Developer-Mode guess
+    // kept the cleartext for a secured printer, research/10.03), so flip the
+    // shape of the cloud task — for this code set that means creating it
+    // with the PoP pair, the dispatch form firmware accepted before the
+    // mytask_pop gate (issue #50). One-shot inside
+    // retry_cloud_task_other_shape via pending_cloud_task_. A repeated
+    // 84033543 falls through to the skip below: our signed frames never
+    // answer 543 (research/10.04), so that is the original rejection
+    // re-delivered and flipping it could start a second task.
+    if (!task_id.empty() && cloud_print::is_rescue_failure(err_code)) {
+        bool rescued = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            rescued = rescued_tasks_.count(task_id) != 0;
+        }
+        if (rescued) {
+            OBN_INFO("rescue_cloud_project_file dev=%s task=%s: local signed "
+                     "rescue rejected (err_code %lld); flipping the task shape",
+                     dev_id.c_str(), task_id.c_str(), err_code);
+            std::thread([this, dev_id, task_id]() {
+                retry_cloud_task_other_shape(dev_id, task_id);
+            }).detach();
+            return;
+        }
+    }
+
+    if (!is_rejection) return;
 
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1551,14 +1578,19 @@ void Agent::rescue_cloud_project_file(const std::string& dev_id,
 
     // Fire on background thread so we don't block the MQTT receive callback.
     std::string dev_id_copy = dev_id;
-    std::thread([this, dev_id_copy, req_json]() mutable {
+    std::thread([this, dev_id_copy, req_json, task_id]() mutable {
         int rc = send_message(dev_id_copy, req_json, /*qos=*/0);
         if (rc == BAMBU_NETWORK_SUCCESS) {
             OBN_INFO("rescue_cloud_project_file dev=%s: signed project_file dispatched OK",
                      dev_id_copy.c_str());
         } else {
-            OBN_WARN("rescue_cloud_project_file dev=%s: send_message failed rc=%d",
+            // The rescue never reached the printer, so no rejection of it
+            // will ever come back: the print is dead unless the task shape
+            // is flipped right here.
+            OBN_WARN("rescue_cloud_project_file dev=%s: send_message failed "
+                     "rc=%d; flipping the task shape",
                      dev_id_copy.c_str(), rc);
+            retry_cloud_task_other_shape(dev_id_copy, task_id);
         }
     }).detach();
 }

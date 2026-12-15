@@ -784,21 +784,29 @@ bool apply_mytask_pop(std::map<std::string, std::string>& hdrs,
 bool should_retry_mytask_pop(int status_code, bool pop_attached)
 { return status_code == 403 && !pop_attached; }
 
-// A printer-side rejection our local re-sign rescue could not answer: the
-// printer replies 84033547 to the rescued frame because it cannot
-// path-build our app cert (missing intermediate CA, research/08.04), so the
-// print is dead unless the cloud re-creates the task with the PoP pair —
-// the dispatch form that firmware accepted before the mytask_pop gate
-// (issue #50, A1 mini fw 01.09.00.00). The guards keep the retry from
+// One flip of the dispatch shape after the printer refused the task. The
+// pair decides the shape: with it the cloud field-encrypts into url_enc
+// only, without it the cleartext url. The mytask_pop gate only guesses
+// which shape the target printer reads, and a wrong guess surfaced as a
+// whole class of dead prints — a secured printer on a lenient account
+// never starts (issue #50 and the 2026-12-15 hub report), a cleartext
+// reader given the pair answers ERROR STATE (issue #23). So a refused
+// task is re-created in the OTHER shape once: without pair -> with pair
+// (the secured form, also the strict account's 403 form), with pair ->
+// without (the cleartext form old firmware reads). Guards keep it from
 // firing when it cannot help: the kept create params must match the
-// rejected task, the original dispatch must have omitted the pair (a
-// pair-carrying dispatch that failed would be repeated verbatim), the user
-// must not have forced mytask_pop=0, and the pair must be buildable (a
-// retry without signing material would create a second cleartext task the
-// printer rejects again).
-bool should_escalate_mytask_pop(bool params_match, bool pop_attached,
-                                bool cfg_forced_off, bool pop_material_ok)
-{ return params_match && !pop_attached && !cfg_forced_off && pop_material_ok; }
+// rejected task (one-shot, the caller consumes them), an explicit
+// mytask_pop = 0 / 1 in obn.conf is never overridden, and the pair
+// direction needs buildable signing material (a retry without it would
+// create a second cleartext task the printer rejects again).
+bool should_flip_task_shape(bool params_match, bool pop_attached,
+                            bool cfg_forced_off, bool cfg_forced_on,
+                            bool pop_material_ok)
+{
+    if (!params_match) return false;
+    if (pop_attached) return !cfg_forced_on;
+    return !cfg_forced_off && pop_material_ok;
+}
 
 int create_task(const std::string& api, const std::string& region,
                 const std::string& token,
@@ -847,8 +855,8 @@ int create_task(const std::string& api, const std::string& region,
         pop_attached = true;
     }
     // Final state of the pair on the wire (the 403 retry may have added it);
-    // callers keep it to decide whether a printer-side rejection could be
-    // retried with the pair (issue #50).
+    // callers keep it to decide which shape a printer-side rejection must
+    // flip to (issue #50 / #23 ladder).
     if (out_pop_attached) *out_pop_attached = pop_attached;
 
     // Hard-fail on any transport error or non-2xx: POST /my/task registers the
@@ -898,6 +906,20 @@ int create_task(const std::string& api, const std::string& region,
 
 } // namespace
 
+// A project_file rejection that can only answer our own signed re-publish,
+// never the cloud's unsigned dispatch (that one is always 84033543):
+// 84033547 = the printer cannot path-build our app cert, 84033545 = the
+// signer is not in the trust store (fresh install whose app_cert_install
+// has not landed), 84033544 = file verify refused the cleartext url a
+// secured printer was sent (research/10.04). rescue_cloud_project_file
+// uses it to flip the shape of a refused task (issue #50 ladder rung 2);
+// a repeated 84033543 is the original rejection seen again and must not
+// flip.
+namespace cloud_print {
+bool is_rescue_failure(long long code)
+{ return code == 84033544LL || code == 84033545LL || code == 84033547LL; }
+} // namespace cloud_print
+
 #ifdef OBN_TESTING
 // Thin wrappers that give anonymous-namespace functions external linkage
 // so cloud_print_test can exercise them without extracting them.
@@ -917,10 +939,12 @@ bool test_apply_mytask_pop(std::map<std::string, std::string>& hdrs,
     { return apply_mytask_pop(hdrs, region, printer_secured); }
 bool test_should_retry_mytask_pop(int status_code, bool pop_attached)
     { return should_retry_mytask_pop(status_code, pop_attached); }
-bool test_should_escalate_mytask_pop(bool params_match, bool pop_attached,
-                                     bool cfg_forced_off, bool pop_material_ok)
-    { return should_escalate_mytask_pop(params_match, pop_attached,
-                                        cfg_forced_off, pop_material_ok); }
+bool test_should_flip_task_shape(bool params_match, bool pop_attached,
+                                 bool cfg_forced_off, bool cfg_forced_on,
+                                 bool pop_material_ok)
+    { return should_flip_task_shape(params_match, pop_attached,
+                                    cfg_forced_off, cfg_forced_on,
+                                    pop_material_ok); }
 } // namespace cloud_print
 #endif
 
@@ -1137,18 +1161,18 @@ int Agent::run_cloud_print_job(const BBL::PrintParams& p,
     return 0;
 }
 
-// Second rung of the issue #50 ladder: the local signed rescue of an
-// unsigned cloud dispatch was itself rejected (printer answered 84033547,
-// it cannot path-build our app cert), so re-create the cloud task with the
-// PoP pair attached. The cloud then field-encrypts and signs the dispatch
-// itself — the exact form this firmware accepted before the mytask_pop gate
-// (pre-gate sessions of issue #50's reporter print fine), and a form whose
-// trust chain is the printer's, not ours. One-shot: the kept params are
-// consumed here, so a second rejection of the retry (or a second 547) falls
-// back to the existing behaviour instead of looping. Runs on a detached
-// thread from rescue_cloud_project_file(); only ever called there.
-void Agent::retry_cloud_task_with_pop(const std::string& dev_id,
-                                      const std::string& task_id)
+// Second rung of the ladder: the printer refused the task in the shape the
+// mytask_pop gate chose (a local signed rescue answered 84033547 / 84033544
+// / 84033545, or the dispatch itself came back result FAIL / ERROR STATE),
+// so re-create the cloud task in the OTHER shape — with the PoP pair when
+// the refused task carried none (the form firmware accepted before the
+// mytask_pop gate, issue #50), without the pair when it did (the cleartext
+// form old firmware reads, issue #23). One-shot: the kept params are
+// consumed here, so a second refusal of the retry falls back to the
+// existing behaviour instead of looping. Runs on a detached thread from
+// rescue_cloud_project_file(); only ever called there.
+void Agent::retry_cloud_task_other_shape(const std::string& dev_id,
+                                         const std::string& task_id)
 {
     PendingCloudTask t;
     bool params_match = false;
@@ -1166,34 +1190,39 @@ void Agent::retry_cloud_task_with_pop(const std::string& dev_id,
     }
     const auto& cfg = obn::config::current();
     const bool cfg_forced_off = cfg.mytask_pop_set && !cfg.mytask_pop;
+    const bool cfg_forced_on  = cfg.mytask_pop_set &&  cfg.mytask_pop;
     std::map<std::string, std::string> probe;
     const bool material_ok = obn::signing::add_pop_headers(probe);
-    if (!should_escalate_mytask_pop(params_match, pop_attached,
-                                    cfg_forced_off, material_ok)) {
-        OBN_INFO("cloud_print: retry_with_pop dev=%s task=%s: skipped "
+    if (!should_flip_task_shape(params_match, pop_attached, cfg_forced_off,
+                                cfg_forced_on, material_ok)) {
+        OBN_INFO("cloud_print: retry_other_shape dev=%s task=%s: skipped "
                  "(params_match=%d pop_attached=%d mytask_pop_forced_off=%d "
-                 "pair_buildable=%d)",
+                 "mytask_pop_forced_on=%d pair_buildable=%d)",
                  dev_id.c_str(), task_id.c_str(), params_match, pop_attached,
-                 cfg_forced_off, material_ok);
+                 cfg_forced_off, cfg_forced_on, material_ok);
         return;
     }
 
-    OBN_INFO("cloud_print: retry_with_pop dev=%s task=%s: local rescue "
-             "rejected (84033547); re-creating the task with the PoP pair",
-             dev_id.c_str(), task_id.c_str());
+    const bool want_pair = !pop_attached; // flip to the other shape
+    OBN_INFO("cloud_print: retry_other_shape dev=%s task=%s: printer refused "
+             "the %s dispatch; re-creating the task %s",
+             dev_id.c_str(), task_id.c_str(),
+             pop_attached ? "PoP" : "cleartext",
+             want_pair ? "with the PoP pair" : "without the PoP pair");
     std::string new_task_id;
     bool new_pop = false;
-    // printer_secured=true: with no explicit mytask_pop the pair goes on,
-    // which is the point; an explicit 0 was filtered by cfg_forced_off.
+    // printer_secured feeds apply_mytask_pop's default only; an explicit
+    // mytask_pop in obn.conf still wins there, and the cfg_forced_* guards
+    // above kept only the directions the config allows.
     if (int rc = create_task(t.api, t.region, t.token, t.uid, t.body,
-                             /*printer_secured=*/true, &new_task_id, &new_pop,
-                             /*update_fn=*/nullptr);
+                             /*printer_secured=*/want_pair, &new_task_id,
+                             &new_pop, /*update_fn=*/nullptr);
         rc != 0) {
-        OBN_WARN("cloud_print: retry_with_pop dev=%s: create_task failed "
+        OBN_WARN("cloud_print: retry_other_shape dev=%s: create_task failed "
                  "rc=%d; print stays dead", dev_id.c_str(), rc);
         return;
     }
-    OBN_INFO("cloud_print: retry_with_pop dev=%s: task_id=%s pair=%d "
+    OBN_INFO("cloud_print: retry_other_shape dev=%s: task_id=%s pair=%d "
              "dispatched by the cloud",
              dev_id.c_str(), new_task_id.c_str(), new_pop);
 }
