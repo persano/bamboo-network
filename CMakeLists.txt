@@ -967,6 +967,7 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
         src/auth.cpp
         src/camera_url.cpp
         src/cert_store.cpp
+        src/cloud_print.cpp
         src/config.cpp
         src/cloud_auth.cpp
         src/cloud_presets.cpp
@@ -980,6 +981,8 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
         src/lan_tls.cpp
         src/log.cpp
         src/mqtt_client.cpp
+        src/print_job.cpp
+        src/print_job_naming.cpp
         src/print_params_ftp_prefs.cpp
         src/os_compat.cpp
         src/state.cpp
@@ -989,7 +992,8 @@ if(OBN_BUILD_TESTS AND NOT WIN32)
         src/tunnel_local.cpp
         src/tunnel_upload.cpp
         src/model_metadata.cpp
-        src/zip_read.cpp)
+        src/zip_read.cpp
+        ${OBN_CLOUD_CA_SOURCES})
     target_include_directories(lan_live_test PRIVATE include ${OBN_GENERATED_DIR})
     target_compile_definitions(lan_live_test PRIVATE
         OBN_VERSION_STRING="${OBN_VERSION}"
