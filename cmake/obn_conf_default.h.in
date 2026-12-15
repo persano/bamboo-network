@@ -2,6 +2,7 @@
 
 namespace obn::config {
 
-inline constexpr char kDefaultTemplate[] = R"obn(@OBN_CONF_DEFAULT_TEMPLATE@)obn";
+inline constexpr char kDefaultTemplate[] =
+@OBN_CONF_CHUNKS@;
 
 } // namespace obn::config
